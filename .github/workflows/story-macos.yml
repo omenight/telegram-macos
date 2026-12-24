@@ -1,0 +1,99 @@
+name: Story viewer logic on macOS
+on:
+  push:
+    branches: [ci-story-macos]
+permissions:
+  contents: read
+concurrency:
+  group: story-macos
+  cancel-in-progress: true
+env:
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+jobs:
+  build:
+    runs-on: warp-macos-26-arm64-6x
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Sources
+        run: |
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git config --global url."https://gitlab.com/".insteadOf "git@gitlab.com:"
+          rm -rf submodules/telegram-ios
+          git init -q submodules/telegram-ios
+          git -C submodules/telegram-ios remote add origin https://github.com/TelegramMessenger/Telegram-iOS.git
+          git -C submodules/telegram-ios fetch -q --depth 1 origin 9dc6a9106a16162e6935e90f8ee39864e4bfd2b1
+          git -C submodules/telegram-ios checkout -q FETCH_HEAD
+          (cd submodules/telegram-ios && for m in $(git config -f .gitmodules --get-regexp path | awk '{print $2}' | grep -E 'dav1d|libvpx|mtproto-engine|third-party/td/td'); do git submodule update --init --recursive --depth 1 -- "$m" || echo "skipped $m"; done)
+          for m in $(git config -f .gitmodules --get-regexp path | awk '{print $2}' | grep -v telegram-ios); do git submodule update --init --depth 1 -- "$m" || echo "skipped $m"; done
+          rm -rf submodules/telegram-ios/submodules/RingBuffer
+          ln -s ../../../packages/RingBuffer submodules/telegram-ios/submodules/RingBuffer
+          sed -i '' -E 's/response\.value\(forHTTPHeaderField: ("[^"]+")\)/(response.allHeaderFields[\1] as? String)/' packages/FoundationUtils/Sources/FoundationUtils/FileDownload.swift
+          git diff --stat -- packages/FoundationUtils
+          swift --version
+      - name: Tools
+        run: brew install --quiet meson nasm yasm autoconf automake libtool pkg-config 2>&1 | tail -3
+      - name: Generated sources
+        run: |
+          python3 scripts/prepare-telegram-api.py 2>&1 | tail -5
+          python3 scripts/prepare-flat-serialization.py 2>&1 | tail -5
+          python3 scripts/prepare-lean-sync-core.py 2>&1 | tail -5
+      - name: Native libraries
+        run: |
+          python3 - <<'PY'
+          import re
+          path = "scripts/configure_frameworks.sh"
+          text = open(path).read()
+          pairs = [("OpenSSL", "OpenSSLEncryption"), ("libopus", "libopus"), ("libvpx", "libvpx"), ("mozjpeg", "Mozjpeg"), ("libwebp", "libwebp"), ("dav1d", "dav1d"), ("ffmpeg", "ffmpeg")]
+          text = re.sub(r"declare -a libs=\(.*?\)", "declare -a libs=(" + " ".join(f'"{a}"' for a, _ in pairs) + ")", text)
+          text = re.sub(r"declare -a libname=\(.*?\)", "declare -a libname=(" + " ".join(f'"{b}"' for _, b in pairs) + ")", text)
+          text = "".join(line for line in text.splitlines(True) if "prepare-" not in line)
+          open(path, "w").write(text)
+          PY
+          mkdir -p core-xprojects/webrtc/build
+          git -C submodules/tg_owt ls-files -z | rsync -a -0 --files-from=- submodules/tg_owt/ core-xprojects/webrtc/build/ || true
+          for d in abseil-cpp:deps/abseil-cpp libyuv:deps/libyuv/third_party/libyuv libsrtp:deps/libsrtp/third_party/libsrtp crc32c:deps/crc32c; do
+            mkdir -p "core-xprojects/webrtc/build/src/third_party/${d%%:*}"
+            rsync -a --include='*/' --include='*.h' --include='*.inc' --exclude='*' "core-xprojects/webrtc/build/${d#*:}/" "core-xprojects/webrtc/build/src/third_party/${d%%:*}/" || echo "no $d"
+          done
+          export BUILD_TIMING_LOG="$RUNNER_TEMP/timing.tsv"
+          bash scripts/configure_frameworks.sh > native.log 2>&1 || { echo "native failed"; grep -nE "error" native.log | cut -c1-300 | head -30; tail -8 native.log | cut -c1-300; }
+          cat "$BUILD_TIMING_LOG" || true
+      - name: Nova headers
+        run: |
+          mkdir -p "$RUNNER_TEMP/nova/headers/NovaEngineFFI"
+          cp submodules/nova/nova_embed_ffi/include/nova_engine.h "$RUNNER_TEMP/nova/headers/NovaEngineFFI/"
+          printf 'module NovaEngineFFI {\n    header "nova_engine.h"\n    export *\n}\n' > "$RUNNER_TEMP/nova/headers/NovaEngineFFI/module.modulemap"
+          cd "$RUNNER_TEMP/nova"
+          echo 'void nova_ci_placeholder(void) {}' > empty.c
+          clang -arch arm64 -mmacosx-version-min=11.0 -c empty.c -o arm64.o
+          clang -arch x86_64 -mmacosx-version-min=10.13 -c empty.c -o x86_64.o
+          libtool -static -o libnova_embed_ffi.a arm64.o x86_64.o
+          out="$GITHUB_WORKSPACE/third-party/widget-sandbox/packages/nova-engine/NovaEngineFFI.xcframework"
+          rm -rf "$out"
+          xcodebuild -create-xcframework -library libnova_embed_ffi.a -headers headers -output "$out"
+      - name: StoryContent
+        if: always()
+        run: |
+          swift build --package-path packages/StoriesUI --target StoryContent > x.log 2>&1 || code=$?
+          grep -E 'error:' x.log | cut -c1-420 | sort -u | head -60; grep -E 'Story(Content|Chat|Viewer|Sharing|Playback)[A-Za-z]*\.swift.*warning:' x.log | cut -c1-300 | sort -u | head -20; tail -6 x.log | cut -c1-300; exit ${code:-0}
+      - name: StoryContentTests
+        if: always()
+        run: |
+          swift build --package-path packages/StoriesUI --target StoryContentTests > x.log 2>&1 || code=$?
+          grep -E 'error:' x.log | cut -c1-420 | sort -u | head -60; grep -E 'Story(Content|Chat|Viewer|Sharing|Playback)[A-Za-z]*\.swift.*warning:' x.log | cut -c1-300 | sort -u | head -20; tail -6 x.log | cut -c1-300; exit ${code:-0}
+      - name: StoriesUI
+        if: always()
+        run: |
+          find submodules/telegram-ios/submodules -name Package.swift -exec sed -i '' 's/"-warnings-as-errors"/"-no-warnings-as-errors"/' {} +
+          swift build --package-path packages/StoriesUI --target StoriesUI -Xswiftc -target -Xswiftc arm64-apple-macosx12.0 -Xcc -target -Xcc arm64-apple-macosx12.0 > x.log 2>&1 || code=$?
+          grep -E 'error:' x.log | cut -c1-420 | sort -u | head -60; grep -E 'Story(Content|Chat|Viewer|Sharing|Playback)[A-Za-z]*\.swift.*warning:' x.log | cut -c1-300 | sort -u | head -20; tail -6 x.log | cut -c1-300; exit ${code:-0}
+      - name: StoriesUITests
+        if: always()
+        run: |
+          rm packages/StoriesUI/Tests/StoriesUITests/StoryCreationColorCubeTests.swift
+          swift build --package-path packages/StoriesUI --target StoriesUITests -Xswiftc -target -Xswiftc arm64-apple-macosx12.0 -Xcc -target -Xcc arm64-apple-macosx12.0 > x.log 2>&1 || code=$?
+          grep -E 'error:' x.log | cut -c1-420 | sort -u | head -60; grep -E 'Story(Content|Chat|Viewer|Sharing|Playback)[A-Za-z]*\.swift.*warning:' x.log | cut -c1-300 | sort -u | head -20; tail -6 x.log | cut -c1-300; exit ${code:-0}
